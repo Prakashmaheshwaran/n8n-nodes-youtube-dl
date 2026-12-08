@@ -1,0 +1,27 @@
+name: Runtime fixtures
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['node:22-bookworm-slim', 'node:22-alpine', 'n8nio/n8n:2.50.8']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm run lint && npm run build
+      - name: Exercise verified installation and loopback media on a read-only mount
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm --user 1000:1000 -v "$PWD:/work:ro" -w /work \
+            -e N8N_USER_FOLDER=/tmp/n8n-user --entrypoint node \
+            "$IMAGE" --test test/node.test.js

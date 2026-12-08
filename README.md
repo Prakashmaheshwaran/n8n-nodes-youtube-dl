@@ -4,7 +4,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/n8n-nodes-youtube-dl.svg)](https://www.npmjs.com/package/n8n-nodes-youtube-dl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-An n8n community node for downloading videos, audio, transcripts, and subtitles from YouTube and 1000+ other sites. Powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp) — install the node, and it just works. No Python, no FFmpeg, no Docker modifications needed.
+An n8n community node for downloading videos, audio, transcripts, and subtitles from YouTube and 1000+ other sites. Powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ## Features
 
@@ -14,11 +14,11 @@ An n8n community node for downloading videos, audio, transcripts, and subtitles 
 - **Get Transcript** — Extract video transcripts/subtitles as structured text with timestamps
 - **Download Subtitles** — Save subtitle files in SRT, VTT, or ASS formats
 - **1000+ Sites** — Works with YouTube, Vimeo, Twitter/X, TikTok, and [many more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)
-- **Plug-and-Play** — Auto-downloads the latest yt-dlp binary on install; auto-fixes Alpine/musl Docker environments at runtime
+- **Verified downloads** — Installs a pinned upstream executable, including native Alpine/musl builds.
 - **Resolution Selection** — Choose from Highest, 4K, 1440p, 1080p, 720p, 480p, 360p, or Lowest
 - **Proxy Support** — Route requests through HTTP, HTTPS, or SOCKS5 proxies
 - **Cookie Authentication** — Access age-restricted or private videos with browser cookies
-- **Custom yt-dlp Flags** — Pass any yt-dlp flags for advanced use cases (rate limiting, SponsorBlock, geo-bypass, etc.)
+- **Custom yt-dlp Flags** — Configure networking, rate limits, and SponsorBlock.
 - **Zero Runtime Dependencies** — The npm package has no `node_modules` dependencies at all
 - **Memory Efficient** — Streams large files instead of buffering them in memory
 
@@ -104,22 +104,24 @@ For age-restricted or private videos, configure **YouTube Cookies** credentials:
 
 The node uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), the most actively maintained video downloader. Here's how the binary management works:
 
-1. **At install time** (`npm install`): Downloads the latest standalone yt-dlp binary for your platform
-2. **At runtime** (if the binary is missing): Auto-downloads and caches the binary with curl/wget/https fallbacks
-3. **On Alpine/musl** (Docker): Detects the musl libc incompatibility and automatically deploys a tiny compatibility shim via `LD_PRELOAD` — no root access or package installation needed
+1. `YT_DLP_PATH` or a working `yt-dlp` on the host PATH selects an administrator-managed installation.
+2. Otherwise installation and first use share a pinned release and SHA-256 manifest. The executable is verified before installation and on first use in each process.
+3. Read-only package installs use a cache under `N8N_USER_FOLDER` (default `~/.n8n`). Upgrading the node refreshes its managed yt-dlp version.
+
+Workflow custom flags accept `--limit-rate`, `--retries`, `--socket-timeout`, `--sleep-interval`, `--max-sleep-interval`, `--sponsorblock-remove`, `--sponsorblock-mark`, `--geo-bypass-country`, `--geo-bypass`, `--force-ipv4`, `--force-ipv6`, and `--no-progress`. Other options are rejected. Workflows previously passing other flags must remove them or use a host-administered wrapper via `YT_DLP_PATH`.
 
 ### Supported Platforms
 
 | Platform | Architecture | Status |
 |----------|-------------|--------|
-| Linux (glibc) | x64, arm64 | Fully supported |
-| Linux (musl/Alpine) | x64, arm64 | Fully supported (auto-shim) |
+| Linux (glibc) | x64, arm64 | glibc 2.17+ |
+| Linux (musl/Alpine) | x64, arm64 | Native musl 1.2+ binary |
 | macOS | x64, arm64 | Fully supported |
 | Windows | x64 | Fully supported |
 
 ### Docker / n8n Cloud
 
-This node works out of the box with the official `n8nio/n8n` Docker image (Alpine-based). No custom Dockerfile or `apk install` commands needed.
+Self-hosted containers need outbound HTTPS and a writable execution/cache directory, or a preinstalled executable. For full YouTube support the official binary bundles the EJS solver scripts; it also needs a [supported JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS). This node enables its Node.js executable on Node 22+. On Node 18/20, install Deno 2.3+ on the worker PATH. Some formats also require ffmpeg for merging, subtitle conversion, or SponsorBlock.
 
 ## Output
 
@@ -164,11 +166,11 @@ The **Get Transcript** operation returns the full transcript text, timestamped s
 
 ### Binary not found / download fails
 
-The node tries multiple download methods (curl, wget, Node.js https) and multiple directories. If all fail:
+If automatic HTTPS installation fails:
 
 ```bash
 # Option 1: Install yt-dlp manually
-pip install yt-dlp
+pip install 'yt-dlp[default]'
 
 # Option 2: Point to an existing binary
 export YT_DLP_PATH=/usr/local/bin/yt-dlp
@@ -182,7 +184,6 @@ npm install n8n-nodes-youtube-dl
 YouTube may block requests from server IPs. Solutions:
 - Configure **YouTube Cookies** credentials (see above)
 - Use a **proxy** (residential proxies work best)
-- Use the custom flags field to pass `--cookies-from-browser` if running locally
 
 ### No subtitles found
 

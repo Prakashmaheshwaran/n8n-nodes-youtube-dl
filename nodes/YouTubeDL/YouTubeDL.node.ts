@@ -71,8 +71,8 @@ function extractVideoId(input: string): string {
 }
 
 /** Write cookies (EditThisCookie JSON array) → Netscape cookie file for yt-dlp */
-function writeCookieFile(cookies: CookieEntry[]): string {
-  const tmpFile = path.join(os.tmpdir(), `ytdl_cookies_${Date.now()}_${process.pid}.txt`);
+function writeCookieFile(cookies: CookieEntry[], workDir: string): string {
+  const tmpFile = path.join(workDir, `cookies.txt`);
   const lines = ['# Netscape HTTP Cookie File'];
 
   for (const c of cookies) {
@@ -84,7 +84,7 @@ function writeCookieFile(cookies: CookieEntry[]): string {
     lines.push(`${domain}\t${sub}\t${p}\t${sec}\t${exp}\t${c.name}\t${c.value}`);
   }
 
-  fs.writeFileSync(tmpFile, lines.join('\n') + '\n');
+  fs.writeFileSync(tmpFile, lines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
   return tmpFile;
 }
 
@@ -92,9 +92,9 @@ function writeCookieFile(cookies: CookieEntry[]): string {
 async function buildExtraFlags(
   context: IExecuteFunctions,
   itemIndex: number,
-): Promise<{ flags: string[]; cookieFile?: string }> {
+  workDir: string,
+): Promise<string[]> {
   const flags: string[] = [];
-  let cookieFile: string | undefined;
 
   // Proxy
   const useProxy = context.getNodeParameter('useProxy', itemIndex) as boolean;
@@ -110,11 +110,25 @@ async function buildExtraFlags(
   if (customFlags.trim()) {
     // Split respecting quoted strings
     const parts = customFlags.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    flags.push(...parts.map(p => p.replace(/^"|"$/g, '')));
+    const switches = ['--geo-bypass', '--force-ipv4', '--force-ipv6', '--no-progress'];
+    const valued = ['--limit-rate', '--retries', '--socket-timeout', '--sleep-interval',
+      '--max-sleep-interval', '--sponsorblock-remove', '--sponsorblock-mark', '--geo-bypass-country'];
+    for (let i = 0; i < parts.length; i++) {
+      const [option, inline] = parts[i].split(/=(.*)/s, 2);
+      if (switches.includes(option) && inline === undefined) {
+        flags.push(option);
+      } else {
+        const value = (inline ?? parts[++i] ?? '').replace(/^"|"$/g, '');
+        if (!valued.includes(option) || !value || value.startsWith('-')) {
+          throw new Error('Unsupported custom yt-dlp flag or missing value');
+        }
+        flags.push(option, value);
+      }
+    }
   }
 
   // Cookies
-  try {
+  if (context.getNode().credentials?.youTubeDLCookies) {
     const creds = await context.getCredentials('youTubeDLCookies');
     if (creds?.cookiesJson) {
       let parsed: CookieEntry[];
@@ -123,32 +137,15 @@ async function buildExtraFlags(
       } catch {
         throw new Error('Invalid cookies JSON format. Expected a JSON array of cookie objects.');
       }
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        cookieFile = writeCookieFile(parsed);
+      if (!Array.isArray(parsed)) throw new Error('Invalid cookies JSON: expected an array');
+      if (parsed.length > 0) {
+        const cookieFile = writeCookieFile(parsed, workDir);
         flags.push('--cookies', cookieFile);
       }
     }
-  } catch (e: any) {
-    // Re-throw cookie format errors, ignore "no credentials configured"
-    if (e?.message?.includes('Invalid cookies')) throw e;
   }
 
-  return { flags, cookieFile };
-}
-
-function cleanup(...files: (string | undefined)[]) {
-  for (const f of files) {
-    if (f) {
-      try { fs.unlinkSync(f); } catch { /* ignore */ }
-    }
-  }
-}
-
-function makeTmpBase(prefix: string): string {
-  return path.join(
-    os.tmpdir(),
-    `ytdl_${prefix}_${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`,
-  );
+  return flags;
 }
 
 /** Find the file yt-dlp wrote (it adds the extension via %(ext)s) */
@@ -156,7 +153,7 @@ function findOutputFile(tmpBase: string): string | undefined {
   const dir = path.dirname(tmpBase);
   const base = path.basename(tmpBase);
   const files = fs.readdirSync(dir)
-    .filter((f) => f.startsWith(base) && !f.endsWith('.part') && !f.endsWith('.temp'));
+    .filter(f => path.parse(f).name === base && !/\.(part|temp|ytdl)$/.test(f));
   return files.length > 0 ? path.join(dir, files[0]) : undefined;
 }
 
@@ -190,53 +187,49 @@ async function opDownloadVideo(
   videoUrl: string,
   videoId: string,
   itemIndex: number,
+  workDir: string,
 ): Promise<INodeExecutionData> {
   const videoQuality = context.getNodeParameter('videoQuality', itemIndex) as string;
   const customFilename = context.getNodeParameter('outputFilename', itemIndex, '') as string;
-  const { flags, cookieFile } = await buildExtraFlags(context, itemIndex);
+  const flags = await buildExtraFlags(context, itemIndex, workDir);
 
-  const tmpBase = makeTmpBase('v');
-  let outputFile: string | undefined;
+  const tmpBase = path.join(workDir, 'v');
 
-  try {
-    const info = await getInfo(videoUrl, flags);
-    const format = buildFormatFlag(videoQuality);
+  const info = await getInfo(videoUrl, flags);
+  const format = buildFormatFlag(videoQuality);
 
-    await download(videoUrl, `${tmpBase}.%(ext)s`, [...flags, '-f', format]);
+  await download(videoUrl, `${tmpBase}.%(ext)s`, [...flags, '-f', format]);
 
-    outputFile = findOutputFile(tmpBase);
-    if (!outputFile) throw new Error('Download completed but output file not found');
+  const outputFile = findOutputFile(tmpBase);
+  if (!outputFile) throw new Error('Download completed but output file not found');
 
-    const ext = path.extname(outputFile).slice(1) || 'mp4';
-    const title = info.title || 'video';
-    const filename = customFilename || `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}`;
-    const fileSize = fs.statSync(outputFile).size;
+  const ext = path.extname(outputFile).slice(1) || 'mp4';
+  const title = info.title || 'video';
+  const filename = customFilename || `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}`;
+  const fileSize = fs.statSync(outputFile).size;
 
-    // Use n8n's prepareBinaryData for streaming — handles large files without OOM
-    const binaryData = await context.helpers.prepareBinaryData(
-      fs.createReadStream(outputFile),
-      `${filename}.${ext}`,
-      mimeFromExt(ext),
-    );
+  // Use n8n's prepareBinaryData for streaming — handles large files without OOM
+  const binaryData = await context.helpers.prepareBinaryData(
+    fs.createReadStream(outputFile),
+    `${filename}.${ext}`,
+    mimeFromExt(ext),
+  );
 
-    return {
-      json: {
-        success: true,
-        videoId,
-        title: info.title,
-        author: info.uploader || info.channel,
-        lengthSeconds: String(info.duration || 0),
-        viewCount: String(info.view_count || 0),
-        downloadType: 'video',
-        fileSize,
-        format: ext,
-      },
-      binary: { data: binaryData },
-      pairedItem: { item: itemIndex },
-    };
-  } finally {
-    cleanup(outputFile, cookieFile);
-  }
+  return {
+    json: {
+      success: true,
+      videoId,
+      title: info.title,
+      author: info.uploader || info.channel,
+      lengthSeconds: String(info.duration || 0),
+      viewCount: String(info.view_count || 0),
+      downloadType: 'video',
+      fileSize,
+      format: ext,
+    },
+    binary: { data: binaryData },
+    pairedItem: { item: itemIndex },
+  };
 }
 
 async function opDownloadAudio(
@@ -244,52 +237,48 @@ async function opDownloadAudio(
   videoUrl: string,
   videoId: string,
   itemIndex: number,
+  workDir: string,
 ): Promise<INodeExecutionData> {
   const audioQuality = context.getNodeParameter('audioQuality', itemIndex) as string;
   const customFilename = context.getNodeParameter('outputFilename', itemIndex, '') as string;
-  const { flags, cookieFile } = await buildExtraFlags(context, itemIndex);
+  const flags = await buildExtraFlags(context, itemIndex, workDir);
 
-  const tmpBase = makeTmpBase('a');
-  let outputFile: string | undefined;
+  const tmpBase = path.join(workDir, 'a');
 
-  try {
-    const info = await getInfo(videoUrl, flags);
-    const format = audioQuality === 'lowest' ? 'worstaudio' : 'bestaudio';
+  const info = await getInfo(videoUrl, flags);
+  const format = audioQuality === 'lowest' ? 'worstaudio' : 'bestaudio';
 
-    await download(videoUrl, `${tmpBase}.%(ext)s`, [...flags, '-f', format]);
+  await download(videoUrl, `${tmpBase}.%(ext)s`, [...flags, '-f', format]);
 
-    outputFile = findOutputFile(tmpBase);
-    if (!outputFile) throw new Error('Audio download completed but output file not found');
+  const outputFile = findOutputFile(tmpBase);
+  if (!outputFile) throw new Error('Audio download completed but output file not found');
 
-    const ext = path.extname(outputFile).slice(1) || 'webm';
-    const title = info.title || 'audio';
-    const filename =
-      customFilename || `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}_audio`;
-    const fileSize = fs.statSync(outputFile).size;
+  const ext = path.extname(outputFile).slice(1) || 'webm';
+  const title = info.title || 'audio';
+  const filename =
+    customFilename || `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}_audio`;
+  const fileSize = fs.statSync(outputFile).size;
 
-    const binaryData = await context.helpers.prepareBinaryData(
-      fs.createReadStream(outputFile),
-      `${filename}.${ext}`,
-      mimeFromExt(ext),
-    );
+  const binaryData = await context.helpers.prepareBinaryData(
+    fs.createReadStream(outputFile),
+    `${filename}.${ext}`,
+    ext === 'webm' ? 'audio/webm' : mimeFromExt(ext),
+  );
 
-    return {
-      json: {
-        success: true,
-        videoId,
-        title: info.title,
-        author: info.uploader || info.channel,
-        lengthSeconds: String(info.duration || 0),
-        downloadType: 'audio',
-        fileSize,
-        format: ext,
-      },
-      binary: { data: binaryData },
-      pairedItem: { item: itemIndex },
-    };
-  } finally {
-    cleanup(outputFile, cookieFile);
-  }
+  return {
+    json: {
+      success: true,
+      videoId,
+      title: info.title,
+      author: info.uploader || info.channel,
+      lengthSeconds: String(info.duration || 0),
+      downloadType: 'audio',
+      fileSize,
+      format: ext,
+    },
+    binary: { data: binaryData },
+    pairedItem: { item: itemIndex },
+  };
 }
 
 async function opGetVideoInfo(
@@ -297,56 +286,53 @@ async function opGetVideoInfo(
   videoUrl: string,
   videoId: string,
   itemIndex: number,
+  workDir: string,
 ): Promise<INodeExecutionData> {
-  const { flags, cookieFile } = await buildExtraFlags(context, itemIndex);
+  const flags = await buildExtraFlags(context, itemIndex, workDir);
 
-  try {
-    const info = await getInfo(videoUrl, flags);
+  const info = await getInfo(videoUrl, flags);
 
-    const formats = (info.formats || []).map((f: Record<string, unknown>) => ({
-      formatId: f.format_id,
-      formatNote: f.format_note,
-      ext: f.ext,
-      resolution: f.resolution,
-      fps: f.fps,
-      hasVideo: f.vcodec !== 'none',
-      hasAudio: f.acodec !== 'none',
-      videoCodec: f.vcodec,
-      audioCodec: f.acodec,
-      bitrate: f.tbr,
-      videoBitrate: f.vbr,
-      audioBitrate: f.abr,
-      width: f.width,
-      height: f.height,
-      filesize: f.filesize || f.filesize_approx,
-    }));
+  const formats = (info.formats || []).map((f: Record<string, unknown>) => ({
+    formatId: f.format_id,
+    formatNote: f.format_note,
+    ext: f.ext,
+    resolution: f.resolution,
+    fps: f.fps,
+    hasVideo: f.vcodec !== 'none',
+    hasAudio: f.acodec !== 'none',
+    videoCodec: f.vcodec,
+    audioCodec: f.acodec,
+    bitrate: f.tbr,
+    videoBitrate: f.vbr,
+    audioBitrate: f.abr,
+    width: f.width,
+    height: f.height,
+    filesize: f.filesize || f.filesize_approx,
+  }));
 
-    return {
-      json: {
-        success: true,
-        videoId,
-        title: info.title,
-        description: info.description,
-        lengthSeconds: String(info.duration || 0),
-        viewCount: String(info.view_count || 0),
-        uploadDate: info.upload_date,
-        author: {
-          name: info.uploader || info.channel,
-          channelUrl: info.channel_url || info.uploader_url,
-          subscriberCount: info.channel_follower_count,
-        },
-        thumbnails: info.thumbnails,
-        formats,
-        category: info.categories?.[0],
-        keywords: info.tags,
-        isLive: info.is_live || false,
-        videoUrl: info.webpage_url,
+  return {
+    json: {
+      success: true,
+      videoId,
+      title: info.title,
+      description: info.description,
+      lengthSeconds: String(info.duration || 0),
+      viewCount: String(info.view_count || 0),
+      uploadDate: info.upload_date,
+      author: {
+        name: info.uploader || info.channel,
+        channelUrl: info.channel_url || info.uploader_url,
+        subscriberCount: info.channel_follower_count,
       },
-      pairedItem: { item: itemIndex },
-    };
-  } finally {
-    cleanup(cookieFile);
-  }
+      thumbnails: info.thumbnails,
+      formats,
+      category: info.categories?.[0],
+      keywords: info.tags,
+      isLive: info.is_live || false,
+      videoUrl: info.webpage_url,
+    },
+    pairedItem: { item: itemIndex },
+  };
 }
 
 async function opGetTranscript(
@@ -354,99 +340,97 @@ async function opGetTranscript(
   videoUrl: string,
   videoId: string,
   itemIndex: number,
+  workDir: string,
 ): Promise<INodeExecutionData> {
   const subtitleLang = context.getNodeParameter('subtitleLanguage', itemIndex, 'en') as string;
-  const { flags, cookieFile } = await buildExtraFlags(context, itemIndex);
+  const flags = await buildExtraFlags(context, itemIndex, workDir);
 
-  const tmpBase = makeTmpBase('t');
+  const tmpBase = path.join(workDir, 't');
 
-  try {
-    // Get metadata first
-    const info = await getInfo(videoUrl, flags);
+  // Get metadata first
+  const info = await getInfo(videoUrl, flags);
 
-    const bin = await ensureBinary();
+  const bin = await ensureBinary();
 
-    // Try auto-generated subtitles first, then manual
-    const subFlags = [
-      '--skip-download',
-      '--write-auto-subs',
-      '--write-subs',
-      '--sub-lang', subtitleLang,
-      '--sub-format', 'json3',
-      '--no-check-certificates',
-      '--no-warnings',
-      '-o', `${tmpBase}.%(ext)s`,
-      ...flags,
-      videoUrl,
-    ];
+  // Try auto-generated subtitles first, then manual
+  const subFlags = [
+    '--skip-download',
+    '--write-auto-subs',
+    '--write-subs',
+    '--sub-lang', subtitleLang,
+    '--sub-format', 'json3/vtt/srt',
+    '--no-warnings',
+    '-o', `${tmpBase}.%(ext)s`,
+    ...flags,
+    '--', videoUrl,
+  ];
 
-    await runYtDlp(bin, subFlags, 60_000);
+  await runYtDlp(bin, subFlags, 60_000);
 
-    // Find subtitle file (yt-dlp writes .LANG.json3)
-    const dir = path.dirname(tmpBase);
-    const base = path.basename(tmpBase);
-    const subFiles = fs.readdirSync(dir)
-      .filter(f => f.startsWith(base) && (f.endsWith('.json3') || f.endsWith('.vtt') || f.endsWith('.srt')));
+  // Find subtitle file (yt-dlp writes .LANG.json3)
+  const dir = path.dirname(tmpBase);
+  const base = path.basename(tmpBase);
+  const subFiles = fs.readdirSync(dir)
+    .filter(f => f.startsWith(base) && (f.endsWith('.json3') || f.endsWith('.vtt') || f.endsWith('.srt')));
 
-    if (subFiles.length === 0) {
-      return {
-        json: {
-          success: true,
-          videoId,
-          title: info.title,
-          transcript: null,
-          language: subtitleLang,
-          message: `No subtitles found for language "${subtitleLang}"`,
-        },
-        pairedItem: { item: itemIndex },
-      };
-    }
-
-    const subFile = path.join(dir, subFiles[0]);
-    const raw = fs.readFileSync(subFile, 'utf-8');
-
-    // Parse json3 subtitle format into clean text
-    let transcriptText = '';
-    let segments: Array<{ start: number; end: number; text: string }> = [];
-
-    try {
-      const json3 = JSON.parse(raw);
-      if (json3.events) {
-        for (const event of json3.events) {
-          if (!event.segs) continue;
-          const text = event.segs.map((s: Record<string, unknown>) => s.utf8 || '').join('').trim();
-          if (!text || text === '\n') continue;
-          segments.push({
-            start: (event.tStartMs || 0) / 1000,
-            end: ((event.tStartMs || 0) + (event.dDurationMs || 0)) / 1000,
-            text,
-          });
-        }
-        transcriptText = segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim();
-      }
-    } catch {
-      // If not json3, return raw text
-      transcriptText = raw;
-    }
-
-    // Cleanup subtitle file
-    cleanup(subFile);
-
+  if (subFiles.length === 0) {
     return {
       json: {
         success: true,
         videoId,
         title: info.title,
+        transcript: null,
         language: subtitleLang,
-        transcript: transcriptText,
-        segments,
-        wordCount: transcriptText.split(/\s+/).length,
+        message: `No subtitles found for language "${subtitleLang}"`,
       },
       pairedItem: { item: itemIndex },
     };
-  } finally {
-    cleanup(cookieFile);
   }
+
+  const subFile = path.join(dir, subFiles[0]);
+  const raw = fs.readFileSync(subFile, 'utf-8');
+
+  // Parse json3 subtitle format into clean text
+  const segments: Array<{ start: number; end: number; text: string }> = [];
+
+  if (subFile.endsWith('.json3')) {
+    const json3 = JSON.parse(raw);
+    if (json3.events) {
+      for (const event of json3.events) {
+        if (!event.segs) continue;
+        const text = event.segs.map((s: Record<string, unknown>) => s.utf8 || '').join('').trim();
+        if (!text || text === '\n') continue;
+        segments.push({
+          start: (event.tStartMs || 0) / 1000,
+          end: ((event.tStartMs || 0) + (event.dDurationMs || 0)) / 1000,
+          text,
+        });
+      }
+    }
+  } else {
+    const seconds = (stamp: string) => stamp.replace(',', '.').split(':')
+      .reduce((total, part) => total * 60 + Number(part), 0);
+    for (const cue of raw.trim().split(/\r?\n\s*\r?\n/)) {
+      const match = cue.match(/^([\d:]+[.,]\d{3}) --> ([\d:]+[.,]\d{3})[^\n]*\n([\s\S]+)$/m);
+      if (!match) continue;
+      const text = match[3].replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+      if (text) segments.push({ start: seconds(match[1]), end: seconds(match[2]), text });
+    }
+  }
+  const transcriptText = segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim();
+
+  return {
+    json: {
+      success: true,
+      videoId,
+      title: info.title,
+      language: subtitleLang,
+      transcript: transcriptText,
+      segments,
+      wordCount: transcriptText ? transcriptText.split(/\s+/).length : 0,
+    },
+    pairedItem: { item: itemIndex },
+  };
 }
 
 async function opDownloadSubtitles(
@@ -454,77 +438,71 @@ async function opDownloadSubtitles(
   videoUrl: string,
   videoId: string,
   itemIndex: number,
+  workDir: string,
 ): Promise<INodeExecutionData> {
   const subtitleLang = context.getNodeParameter('subtitleLanguage', itemIndex, 'en') as string;
   const subtitleFormat = context.getNodeParameter('subtitleFormat', itemIndex, 'srt') as string;
-  const { flags, cookieFile } = await buildExtraFlags(context, itemIndex);
+  const flags = await buildExtraFlags(context, itemIndex, workDir);
 
-  const tmpBase = makeTmpBase('s');
+  const tmpBase = path.join(workDir, 's');
 
-  try {
-    const info = await getInfo(videoUrl, flags);
-    const bin = await ensureBinary();
+  const info = await getInfo(videoUrl, flags);
+  const bin = await ensureBinary();
 
-    const subFlags = [
-      '--skip-download',
-      '--write-auto-subs',
-      '--write-subs',
-      '--sub-lang', subtitleLang,
-      '--sub-format', subtitleFormat,
-      '--convert-subs', subtitleFormat,
-      '--no-check-certificates',
-      '--no-warnings',
-      '-o', `${tmpBase}.%(ext)s`,
-      ...flags,
-      videoUrl,
-    ];
+  const subFlags = [
+    '--skip-download',
+    '--write-auto-subs',
+    '--write-subs',
+    '--sub-lang', subtitleLang,
+    '--sub-format', `${subtitleFormat}/best`,
+    '--convert-subs', subtitleFormat,
+    '--no-warnings',
+    '-o', `${tmpBase}.%(ext)s`,
+    ...flags,
+    '--', videoUrl,
+  ];
 
-    await runYtDlp(bin, subFlags, 60_000);
+  await runYtDlp(bin, subFlags, 60_000);
 
-    const dir = path.dirname(tmpBase);
-    const base = path.basename(tmpBase);
-    const subFiles = fs.readdirSync(dir)
-      .filter(f => f.startsWith(base) && !f.endsWith('.part'));
+  const dir = path.dirname(tmpBase);
+  const base = path.basename(tmpBase);
+  const subFiles = fs.readdirSync(dir)
+    .filter(f => f.startsWith(`${base}.`) && f.endsWith(`.${subtitleFormat}`));
 
-    if (subFiles.length === 0) {
-      return {
-        json: {
-          success: false,
-          videoId,
-          title: info.title,
-          error: `No subtitles found for language "${subtitleLang}"`,
-        },
-        pairedItem: { item: itemIndex },
-      };
-    }
-
-    const subFile = path.join(dir, subFiles[0]);
-    const ext = path.extname(subFile).slice(1) || subtitleFormat;
-    const title = info.title || 'subtitles';
-    const filename = `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}_${subtitleLang}`;
-
-    const binaryData = await context.helpers.prepareBinaryData(
-      fs.createReadStream(subFile),
-      `${filename}.${ext}`,
-      mimeFromExt(ext),
-    );
-
-    cleanup(subFile);
-
+  if (subFiles.length === 0) {
     return {
       json: {
-        success: true,
+        success: false,
         videoId,
         title: info.title,
-        language: subtitleLang,
-        format: ext,
+        error: `No subtitles found for language "${subtitleLang}"`,
       },
-      binary: { data: binaryData },
       pairedItem: { item: itemIndex },
     };
-  } finally {
-    cleanup(cookieFile);
   }
+
+  const subFile = path.join(dir, subFiles[0]);
+  const ext = path.extname(subFile).slice(1) || subtitleFormat;
+  const title = info.title || 'subtitles';
+  const filename = `${title.replace(/[^a-z0-9]/gi, '_')}_${videoId}_${subtitleLang}`;
+
+  const binaryData = await context.helpers.prepareBinaryData(
+    fs.createReadStream(subFile),
+    `${filename}.${ext}`,
+    mimeFromExt(ext),
+  );
+
+  return {
+    json: {
+      success: true,
+      videoId,
+      title: info.title,
+      language: subtitleLang,
+      format: ext,
+    },
+    binary: { data: binaryData },
+    pairedItem: { item: itemIndex },
+  };
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -707,6 +685,7 @@ export class YouTubeDL implements INodeType {
     const operation = this.getNodeParameter('operation', 0) as string;
 
     for (let i = 0; i < items.length; i++) {
+      let workDir: string | undefined;
       try {
         const rawUrl = this.getNodeParameter('videoUrl', i) as string;
 
@@ -727,22 +706,23 @@ export class YouTubeDL implements INodeType {
         const videoUrl = normalizeUrl(rawUrl);
         const videoId = extractVideoId(rawUrl);
 
+        workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-ytdlp-'));
         let result: INodeExecutionData;
         switch (operation) {
           case 'downloadVideo':
-            result = await opDownloadVideo(this, videoUrl, videoId, i);
+            result = await opDownloadVideo(this, videoUrl, videoId, i, workDir);
             break;
           case 'downloadAudio':
-            result = await opDownloadAudio(this, videoUrl, videoId, i);
+            result = await opDownloadAudio(this, videoUrl, videoId, i, workDir);
             break;
           case 'getInfo':
-            result = await opGetVideoInfo(this, videoUrl, videoId, i);
+            result = await opGetVideoInfo(this, videoUrl, videoId, i, workDir);
             break;
           case 'getTranscript':
-            result = await opGetTranscript(this, videoUrl, videoId, i);
+            result = await opGetTranscript(this, videoUrl, videoId, i, workDir);
             break;
           case 'downloadSubtitles':
-            result = await opDownloadSubtitles(this, videoUrl, videoId, i);
+            result = await opDownloadSubtitles(this, videoUrl, videoId, i, workDir);
             break;
           default:
             throw new NodeOperationError(this.getNode(), `Unknown operation: ${operation}`, {
@@ -763,6 +743,8 @@ export class YouTubeDL implements INodeType {
           `${operation} failed: ${error.message}`,
           { itemIndex: i },
         );
+      } finally {
+        if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
       }
     }
 
