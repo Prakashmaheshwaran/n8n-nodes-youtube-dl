@@ -32,7 +32,9 @@ test('selects native assets; a failed verification leaves no executable or stagi
   assert.throws(() => assetName('linux', 'riscv64', false));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytdlp-check-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  t.mock.method(global, 'fetch', async () => new Response('fixture'));
+  const fetch = global.fetch;
+  t.after(() => { global.fetch = fetch; });
+  global.fetch = async () => new Response('fixture');
   await assert.rejects(install(dir, 'yt-dlp_linux'), /checksum mismatch/);
   assert.deepEqual(fs.readdirSync(path.join(dir, fs.readdirSync(dir)[0])), []);
 });
