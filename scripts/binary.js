@@ -66,7 +66,10 @@ async function resolveBinary() {
     try {
       bin = await install(path.join(__dirname, '..', 'bin'), asset);
     } catch (err) {
-      if (!['EROFS', 'EACCES', 'EPERM'].includes(err.code)) throw err;
+      // Recursive mkdir on a read-only Linux bind mount can report ENOENT for
+      // its missing child. Retry filesystem failures in the user cache, never
+      // retry an HTTP or integrity failure with a different destination.
+      if (!['mkdir', 'mkdtemp', 'open', 'rename', 'unlink', 'rmdir'].includes(err.syscall)) throw err;
       const home = process.env.N8N_USER_FOLDER || path.join(os.homedir(), '.n8n');
       bin = await install(path.join(home, 'ytdlp'), asset);
     }

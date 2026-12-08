@@ -38,6 +38,8 @@ test('selects native assets; a failed verification leaves no executable or stagi
 });
 
 test('real yt-dlp downloads only the local fixture and streams matching bytes', async t => {
+  // Surface setup errors before n8n maps filesystem errors to generic messages.
+  await wrapper.ensureBinary();
   const media = Buffer.alloc(64);
   media.write('RIFF'); media.writeUInt32LE(56, 4); media.write('WAVEfmt ', 8);
   media.writeUInt32LE(16, 16); media.writeUInt16LE(1, 20); media.writeUInt16LE(1, 22);
