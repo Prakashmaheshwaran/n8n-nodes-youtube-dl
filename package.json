@@ -26,7 +26,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/prakashmaheshwaran/n8n-nodes-youtube-dl.git"
+    "url": "git+https://github.com/Prakashmaheshwaran/n8n-nodes-youtube-dl.git"
   },
   "main": "dist/nodes/index.js",
   "scripts": {
