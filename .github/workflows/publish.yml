@@ -1,14 +1,11 @@
 name: Publish to npm with Provenance
 
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - 'package.json'
   workflow_dispatch:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -20,12 +17,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
 
       - name: Check if version changed
         id: version-check
-        if: github.event_name == 'push'
         run: |
           if ! PUBLISHED=$(npm view "$(jq -r .name package.json)" version); then
             echo "::error::Could not determine the published package version; refusing to publish."
@@ -45,15 +41,15 @@ jobs:
           fi
 
       - name: Install dependencies
-        if: steps.version-check.outputs.skip != 'true'
-        run: npm ci
+        if: steps.version-check.outputs.skip == 'false'
+        run: npm ci --ignore-scripts
 
       - name: Build
-        if: steps.version-check.outputs.skip != 'true'
-        run: npm run build --if-present
+        if: steps.version-check.outputs.skip == 'false'
+        run: npm run lint && npm run build && npm test
 
       - name: Publish with provenance
-        if: steps.version-check.outputs.skip != 'true'
+        if: steps.version-check.outputs.skip == 'false'
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
